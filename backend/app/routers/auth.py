@@ -4,6 +4,7 @@ EP-01: POST /api/v1/auth/google/init — Initiate Google Calendar OAuth flow
 EP-02: GET /api/v1/auth/google/callback — Exchange code for token
 """
 
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -23,12 +24,31 @@ SCOPES = [
     "https://www.googleapis.com/auth/calendar.events",
 ]
 
+OAUTH_STATE_TTL_SECONDS = 600
+
 # In-memory state store for OAuth flow (production would use Redis/DB)
-_oauth_states: dict[str, dict] = {}
+_oauth_states: dict[str, float] = {}
+
+
+def _prune_oauth_states(now: float | None = None) -> None:
+    """Remove expired OAuth states."""
+    now = time.time() if now is None else now
+    for state, expires_at in list(_oauth_states.items()):
+        if expires_at <= now:
+            _oauth_states.pop(state, None)
+
+
+def _consume_oauth_state(state: str, now: float | None = None) -> bool:
+    """Consume a state once if present and unexpired."""
+    now = time.time() if now is None else now
+    expires_at = _oauth_states.pop(state, None)
+    return expires_at is not None and expires_at > now
 
 
 def _create_flow() -> Flow:
     """Create Google OAuth flow from client credentials."""
+    if not settings.google_client_id or not settings.google_client_secret:
+        raise HTTPException(status_code=503, detail="Google OAuth is not configured")
     client_config = {
         "web": {
             "client_id": settings.google_client_id,
@@ -38,12 +58,11 @@ def _create_flow() -> Flow:
             "token_uri": "https://oauth2.googleapis.com/token",
         }
     }
-    flow = Flow.from_client_config(
+    return Flow.from_client_config(
         client_config,
         scopes=SCOPES,
         redirect_uri=settings.google_redirect_uri,
     )
-    return flow
 
 
 @router.post("/google/init")
@@ -53,22 +72,15 @@ async def google_auth_init():
     Returns auth_url for the frontend to redirect the user to Google consent screen.
     No auth required.
     """
+    _prune_oauth_states()
     flow = _create_flow()
     auth_url, state = flow.authorization_url(
         access_type="offline",
         include_granted_scopes="true",
         prompt="consent",
     )
-
-    # Store state for verification in callback
-    _oauth_states[state] = {
-        "created_at": datetime.now(timezone.utc).isoformat(),
-    }
-
-    return {
-        "auth_url": auth_url,
-        "state": state,
-    }
+    _oauth_states[state] = time.time() + OAUTH_STATE_TTL_SECONDS
+    return {"auth_url": auth_url, "state": state}
 
 
 @router.get("/google/callback")
@@ -81,23 +93,20 @@ async def google_auth_callback(
 
     Exchanges authorization code for access token. No auth required.
     """
-    # Verify state
-    if state not in _oauth_states:
-        raise HTTPException(status_code=400, detail="Invalid OAuth state")
+    if not _consume_oauth_state(state):
+        raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
 
-    # Clean up used state
-    del _oauth_states[state]
-
-    # Exchange code for token
     flow = _create_flow()
-    flow.fetch_token(code=code)
+    try:
+        flow.fetch_token(code=code)
+    except Exception:
+        raise HTTPException(status_code=400, detail="OAuth code exchange failed")
 
     credentials = flow.credentials
 
-    # Generate a user_id (in production, derive from Google profile)
+    # Generate a user_id (in production, derive from Google profile and issue a session)
     user_id = uuid.uuid4()
 
-    # Store token securely
     user_token = UserToken(
         user_id=user_id,
         google_access_token=credentials.token,
@@ -105,7 +114,6 @@ async def google_auth_callback(
         token_expiry=credentials.expiry.replace(tzinfo=timezone.utc) if credentials.expiry else None,
     )
 
-    # Upsert token
     existing = db.query(UserToken).filter(UserToken.user_id == user_id).first()
     if existing:
         existing.google_access_token = credentials.token
@@ -118,6 +126,5 @@ async def google_auth_callback(
 
     return {
         "user_id": str(user_id),
-        "access_token": credentials.token,
         "consent_granted": True,
     }

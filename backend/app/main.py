@@ -1,8 +1,7 @@
 """CLB FastAPI Application — Cognitive Load Balancer MVP 1.0."""
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
 
 from app.config import settings
 from app.routers import auth, config, consent, health, interventions, miro, scenarios, scores, signals, team, user_data
@@ -11,16 +10,32 @@ app = FastAPI(
     title="Cognitive Load Balancer",
     description="Your Miro board thinks. Your agent acts.",
     version="1.0.0",
+    docs_url="/docs" if settings.app_env != "production" else None,
+    redoc_url=None,
 )
 
 # CORS for Next.js frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[settings.frontend_url],
+    allow_origins=[settings.frontend_url.rstrip("/")],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """Add baseline browser security headers to every response."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if settings.app_env.lower() == "production":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
+
 
 # Routers
 app.include_router(health.router, prefix="/api/v1", tags=["system"])
@@ -53,6 +68,6 @@ async def root():
             "team_heatmap": "/api/v1/team/heatmap",
             "api_docs": "/docs",
         },
-        "miro_board": "https://miro.com/app/board/uXjVHOUD00o=/",
+        "miro_board": settings.miro_board_url,
         "github": "https://github.com/knarayanareddy/cognition",
     }
